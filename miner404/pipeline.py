@@ -31,6 +31,8 @@ ASTRA = "gpt-6-astra"
 SELECT_EFFORT = "medium"
 GATE_EFFORT = "high"  # the step gate's effort
 GATE_MAX_OUTPUT = 16384
+GATE_RESERVE_OUTPUT = 4096  # output tokens the budget reserves per gate ask (replies run ~0.3k, 1.4k at most); requests still send GATE_MAX_OUTPUT
+ASTRA_MAX_PARENT = 24000  # an Astra step rewrites only a parent of at most this many characters; a bigger one gets Sol xhigh
 GENERATE_MAX_OUTPUT = 32768
 SELECT_MAX_OUTPUT = 8192
 GARBAGE_PENALTY = 2.0
@@ -560,6 +562,7 @@ class Call:
     max_output_tokens: int
     text: dict[str, Any] | None = None
     estimate: float = 0.0
+    reserve_output: int = 0  # > 0: the budget reserves this many output tokens instead of max_output_tokens (the request is unchanged)
 
 
 def extract_source(text: str) -> str | None:
@@ -774,7 +777,7 @@ class Pipeline:
             {"type": "input_text", "text": "3D model 1:"}, image(first),
             {"type": "input_text", "text": "3D model 2:"}, image(second),
             {"type": "input_text", "text": prompts.JUDGE_USER.format(angle_desc=angle)}], GATE_EFFORT, GATE_MAX_OUTPUT,
-            text=prompts.judge_schema()) for offset, (first, second, angle, _) in enumerate(asks)]
+            text=prompts.judge_schema(), reserve_output=GATE_RESERVE_OUTPUT) for offset, (first, second, angle, _) in enumerate(asks)]
         gaps = []
         notes = []
         for (_, _, angle, parent_first), reply in zip(asks, self.run_stage(pool, calls), strict=True):
@@ -799,7 +802,7 @@ class Pipeline:
         for call in calls:
             text_chars = len(call.instructions) + sum(len(c.get("text", "")) for c in call.content)
             images = sum(1 for c in call.content if c["type"] == "input_image")
-            call.estimate = worst_case(call.model, text_chars, images, call.max_output_tokens)
+            call.estimate = worst_case(call.model, text_chars, images, call.reserve_output or call.max_output_tokens)
             admitted.append(call if self.budget.reserve(call.estimate) else None)
         futures = [pool.submit(self._dispatch, call) if call is not None else None for call in admitted]
         return [future.result() if future is not None else None for future in futures]
@@ -1025,7 +1028,8 @@ class Pipeline:
         self.plan = plan
         self.renderer.cap = plan.render_cap
         self.wrapper = chain_wrapper(plan.fill)
-        self.end_reserve = 2 * worst_case(SOL, 4000, 11, SELECT_MAX_OUTPUT)
+        # the final select runs only with more than one survivor, which draft_keep 1 never leaves: no reserve for it then
+        self.end_reserve = 2 * worst_case(SOL, 4000, 11, SELECT_MAX_OUTPUT) if plan.draft_keep > 1 else 0.0
         closeup = object_closeup(self.image)
         if closeup is not None:
             self.closeup = [{"type": "input_image", "image_url": data_url(closeup), "detail": "high"}]
@@ -1123,13 +1127,14 @@ class Pipeline:
         calls, names, owners = [], [], []
         bases: dict[int, str] = {}
         for position, parent in enumerate(survivors):
+            sized = astra_sized(step, parent)  # Astra only on a parent of at most ASTRA_MAX_PARENT characters
             focus = step.focus[position % len(step.focus)] if step.focus else ""
-            for number, (model, effort) in enumerate(step.rewrites):
+            for number, (model, effort) in enumerate(sized.rewrites):
                 request_id = REWRITE_BASE * (index + 1) + 10 * position + number
                 extra = (self.gate_notes if "gate" in step.info else "") + step.nudge  # notes, then the step's own line
                 call = self.rewrite_call(request_id, model, effort, parent, focus, extra, step.patch)
-                if step.fallback and not self.fits(call):
-                    call = self.rewrite_call(request_id, *step.fallback, parent, focus, extra, step.patch)
+                if sized.fallback and not self.fits(call):
+                    call = self.rewrite_call(request_id, *sized.fallback, parent, focus, extra, step.patch)
                 if step.patch:
                     bases[len(calls)] = parent.raw
                 calls.append(call)
@@ -1187,6 +1192,14 @@ def readable(text: object) -> bool:
 def text_key(text: object) -> str:
     """Case- and spacing-insensitive form of a read text, for comparing two reads."""
     return "".join(str(text).split()).casefold()
+
+
+def astra_sized(step: Step, parent: Candidate) -> Step:
+    """The step as it runs on this parent: an Astra rewrite of a parent longer than ASTRA_MAX_PARENT characters becomes a Sol
+    xhigh rewrite (falling back to Sol high)."""
+    if step.rewrites and step.rewrites[0][0] == ASTRA and len(parent.raw) > ASTRA_MAX_PARENT:
+        return replace(step, rewrites=((SOL, "xhigh"),), fallback=(SOL, "high"))
+    return step
 
 
 def judge_shots(front: bytes) -> list[bytes]:
